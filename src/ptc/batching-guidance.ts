@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Agent, SandboxMode } from '../adapter/dsh/types.js'
+import { publicToolName } from '../policy.js'
 import { literalShellFileWork } from './shell-file-work.js'
 
 /** Identity of the guidance in the host message source. */
@@ -25,13 +26,24 @@ export const BATCHING_GUIDANCE_REVISION = '9'
  * producer and draws no user bubble for it.
  */
 export const BATCHING_GUIDANCE_SOURCE_KIND = 'dsh-ops:batching-guidance'
+/** Identity of a short correction, kept separate from the one-time lesson. */
+export const BATCHING_NOTICE_ID = 'batching-notice'
+/** Source kind reserved for short corrective notices; the full lesson uses guidance kind once. */
+export const BATCHING_NOTICE_SOURCE_KIND = 'dsh-ops:batching-notice'
 
-// Merge-extensible host sum type: declare the producer's own kind once, so
+// Merge-extensible host sum type: declare each producer-owned kind once, so
 // createUserMessage accepts it without widening the host's known sources.
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'dsh-ops:batching-guidance': {
       readonly kind: 'dsh-ops:batching-guidance'
+      readonly contributor: string
+      readonly revision: string
+      readonly turn: number
+      readonly step: number
+    }
+    'dsh-ops:batching-notice': {
+      readonly kind: 'dsh-ops:batching-notice'
       readonly contributor: string
       readonly revision: string
       readonly turn: number
@@ -257,6 +269,15 @@ function exactPathNote(resident: readonly string[]): string[] {
  * @returns the replacement lines, heading included.
  */
 function directSteps(surface: GuidanceSurface): string[] {
+  if (surface.resident.includes(publicToolName('discover_tool'))) {
+    return [
+      '## Step 3 - choose a tool',
+      '',
+      'This scope has no loader. Use `ops_discover_tool` to search the index or select an exact',
+      'entry; `ops_tool_info` returns its original description. A selected tool mounts on the',
+      'next model step, never in the current frozen SDK.',
+    ]
+  }
   if (surface.resident.length === 0) {
     return [
       '## Step 3 - what this scope publishes',
@@ -762,10 +783,11 @@ export interface ProgramLatch {
  * procedure: repeating it here would spend the same words on every turn. The plan
  * notice says only that the comment is missing, which is all that category asks for.
  * @param category - the category that earned the notice.
- * @param shape - the program shape the notice describes.
+ * @param surface - what the scope publishes; only the bypass notice reads it, to name APIs
+ *   the scope can actually reach.
  * @returns the model-facing text, without the plugin-context envelope.
  */
-export function noticeText(category: BatchingCategory, shape: ProgramShape, surface: GuidanceSurface): string {
+export function noticeText(category: BatchingCategory, surface: GuidanceSurface): string {
   if (category === 'plan') {
     return [
       'Your last program did not open with a plan line.',
@@ -840,7 +862,7 @@ export function createProgramLatch(surfaceOf: (agent: Agent) => GuidanceSurface)
       state.armed[category] = false
       state.sent[category] += 1
       // Read-only policy is per agent, so the surface is resolved at delivery time.
-      return { category, turn: state.turn, text: noticeText(category, shape, surfaceOf(agent)) }
+      return { category, turn: state.turn, text: noticeText(category, surfaceOf(agent)) }
     },
     isArmed(agent, category) { return stateFor(agent).armed[category] },
     stats(agent) {

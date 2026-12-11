@@ -1,7 +1,7 @@
 /**
- * The four-account OPS-PTC cost ledger (#991).
+ * The four-account PTC cost ledger (#991).
  *
- * V1 (#990) proved the measured group truly enters OPS-PTC. This suite answers
+ * V1 (#990) proved the measured group truly enters PTC. This suite answers
  * what V2 asks on top of that entry: how many raw UTF-8 bytes each account
  * costs, with an item-name list, and never mixed together:
  *
@@ -28,7 +28,7 @@ import path from 'node:path'
 import * as FsTools from '@deepseek-ai/dsh-tool-fs'
 import * as SearchTools from '@deepseek-ai/dsh-tool-fs-search'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { analyzeProgram, noticeText } from '../lib/ptc/batching-guidance.js'
+import { noticeText } from '../lib/ptc/batching-guidance.js'
 import { requireWorker } from './lib/boundary.mjs'
 import { bootEntryGroup, enterPtc } from './lib/ptc-entry.mjs'
 import { prepareStep } from './lib/executor.mjs'
@@ -42,6 +42,12 @@ const HOST_PLUGINS = [[FsTools, {}], [SearchTools, { sampleOverCapGlobResults: f
 const OFFICIAL = ['read', 'glob', 'grep']
 /** A thin single-dispatch program with no plan line: it earns one plan notice. */
 const THIN_PROGRAM = "const row = await tools.ops_inspect_local_file({ path: 'ledger-note' })\ninspect(row)"
+/**
+ * The surface the notice texts are rendered against when history is classified.
+ * Only the bypass wording reads it; the plan and shape notices ignore it, so the same
+ * object keeps all three comparisons next to the fixture that earns them.
+ */
+const NOTICE_SURFACE = { loader: true, resident: [], loadable: [] }
 /** A compliant load step: plan line plus one batched dispatch; it earns no notice. */
 const LOAD_PROGRAM = '// plan: load the on-demand search APIs\n'
   + "const [loaded] = await Promise.all([tools.ops_load_sdk({ tools: ['glob', 'grep', 'read_files'] })])\n"
@@ -98,12 +104,12 @@ function deliveredSystem(messages) {
 function historyItemsOf(messages) {
   const items = []
   for (const message of messages) {
-    if (message.source?.kind !== 'dsh-ops:batching-guidance') continue
+    if (message.source?.kind !== 'dsh-ops:batching-guidance' && message.source?.kind !== 'dsh-ops:batching-notice') continue
     const text = textOf(message)
-    const kind = text.startsWith('# Batch tool calls') ? 'teaching'
-      : text === noticeText('plan', analyzeProgram(THIN_PROGRAM)) ? 'notice:plan'
-        : text === noticeText('shape', analyzeProgram(THIN_PROGRAM), { loader: true, resident: [], loadable: [] }) ? 'notice:shape'
-          : text === noticeText('bypass', analyzeProgram(THIN_PROGRAM), { loader: true, resident: [], loadable: [] }) ? 'notice:bypass' : 'unknown'
+    const kind = message.source.kind === 'dsh-ops:batching-guidance' && text.startsWith('# Batch tool calls') ? 'teaching'
+      : message.source.kind === 'dsh-ops:batching-notice' && text === noticeText('plan', NOTICE_SURFACE) ? 'notice:plan'
+        : message.source.kind === 'dsh-ops:batching-notice' && text === noticeText('shape', NOTICE_SURFACE) ? 'notice:shape'
+          : message.source.kind === 'dsh-ops:batching-notice' && text === noticeText('bypass', NOTICE_SURFACE) ? 'notice:bypass' : 'unknown'
     items.push({ role: message.role, kind, bytes: bytes(text), sha: sha(text) })
   }
   return items
@@ -118,7 +124,11 @@ function historyItemsOf(messages) {
  * @returns {Promise<object>} the ledger, or an invalid-entry report.
  */
 async function runScenario(root, { hostPlugins = [] } = {}) {
-  const group = await bootEntryGroup(root, { hostPlugins })
+  // This scenario asserts on delivered notices, so it asks for the guidance switch
+  // itself instead of inheriting a harness default: an explicit value is spread last
+  // and therefore wins over any injected one, and it still applies once the helper
+  // stops injecting its own.
+  const group = await bootEntryGroup(root, { hostPlugins, switches: { batchingGuidance: true, bash: false } })
   try {
     const routing = await enterPtc(group)
     if (routing.status !== 'entered') return { invalid: routing }
@@ -192,14 +202,18 @@ function printLedger(ledger) {
   console.log(JSON.stringify({ fourAccounts: { ...marker, history: after.history, officialSchema: ledger.official } }))
 }
 
-await test('the four accounts of one OPS-PTC group: system, its SDK subset, the wire, and the notice history', async () => {
+await test('the four accounts of one PTC group: system, its SDK subset, the wire, and the notice history', async () => {
   const first = await withTempDir('ptc-cost-accounts-a', root => runScenario(root, { hostPlugins: HOST_PLUGINS }))
   assert.equal(first.invalid, undefined, 'the routing gate failed: ' + JSON.stringify(first.invalid ?? {}))
   const { official, snapshots, requests } = first
   // C: every record carries the scripted/0 marker; no real model request left the fixture.
   assert.equal(first.environment.provider, 'scripted')
   assert.equal(first.environment.networkModelRequests, 0)
-  assert.equal(first.environment.agentPreset, 'ops-ptc')
+  assert.equal(first.environment.agentPreset, 'ptc')
+  // The scenario owns the switch: without delivery there is no notice to account for,
+  // so a silent default change must fail here rather than shrink the history.
+  assert.equal(first.environment.switches.batchingGuidance, true, 'the scenario asks for the guidance explicitly')
+  assert.equal(first.environment.switches.bash, false, 'the scenario turns the bash tool off')
   // D: the official provider is mounted for real; absent providers are covered below.
   assert.equal(official.status, 'mounted', 'official read/glob/grep must be present: ' + JSON.stringify(official))
   // A/B: per snapshot, system is the sum of its named sections plus the pinned joins,
@@ -255,7 +269,8 @@ await test('the four accounts of one OPS-PTC group: system, its SDK subset, the 
     assert.notEqual(item.kind, 'unknown', 'all owned guidance is accounted for')
   }
   assert.deepEqual(kindsAt('first'), ['teaching'], 'the first request opens with the lesson in history')
-  assert.deepEqual(kindsAt('after-notice'), ['teaching', 'notice:plan'], 'the thin program earns exactly one plan notice')
+  assert.deepEqual(requests.find(request => request.label === 'first').history.map(item => item.kind), ['teaching'], 'the lesson source appears exactly once')
+  assert.deepEqual(kindsAt('after-notice'), ['teaching', 'notice:plan'], 'the thin program earns exactly one plan notice under its distinct source')
   assert.deepEqual(kindsAt('before-load'), ['teaching', 'notice:plan'])
   assert.deepEqual(kindsAt('after-load'), ['teaching', 'notice:plan'], 'a compliant load earns no new notices')
   assert.deepEqual(kindsAt('repeat'), ['teaching', 'notice:plan'], 'no re-teaching, no duplicate notice')

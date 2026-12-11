@@ -168,6 +168,7 @@
     "cordis.patch.yml",
     "presets",
     "prompts",
+    "catalogs",
     "dsh-plugin.json",
     "docs/assets/icon.png",
     "locale",
